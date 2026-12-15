@@ -1,71 +1,115 @@
 import { NextRequest, NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { docJobs } from "@/db/schema";
-import { SarvamApiError, isMockMode, submitDocExtract } from "@/lib/sarvam";
+import { docJobs, ledgerEntries } from "@/db/schema";
+import {
+  SarvamApiError,
+  getDocJobStatus,
+  isMockMode,
+  mockDocExtract,
+  type DocExtractResult,
+} from "@/lib/sarvam";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const MAX_DOC_BYTES = 15 * 1024 * 1024; // 15 MB
-const ALLOWED_DOC_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-  "image/bmp",
-  "image/tiff",
-  "application/pdf",
-];
-
 /**
- * POST /api/bills — upload a bill/receipt image or PDF and start a
- * Sarvam Document AI extraction job.
+ * GET /api/bills/[jobId] — poll job status.
+ * In mock mode the lifecycle is simulated from elapsed time:
+ *   0–2s queued → 2–5s processing → completed.
+ * On completion the extracted bill is saved to the ledger automatically.
  */
-export async function POST(request: NextRequest) {
+export async function GET(
+  _request: NextRequest,
+  { params }: { params: Promise<{ jobId: string }> },
+) {
   try {
-    const form = await request.formData();
-    const file = form.get("file");
-    if (!(file instanceof File)) {
-      return NextResponse.json({ error: "No document file was provided." }, { status: 400 });
-    }
-    if (file.size === 0) {
-      return NextResponse.json({ error: "The document file is empty." }, { status: 400 });
-    }
-    if (file.size > MAX_DOC_BYTES) {
-      return NextResponse.json({ error: "Document is too large (max 15 MB)." }, { status: 413 });
-    }
-    if (file.type && !ALLOWED_DOC_TYPES.includes(file.type)) {
-      return NextResponse.json(
-        { error: `Unsupported document type: ${file.type}. Use JPG, PNG, WebP or PDF.` },
-        { status: 400 },
-      );
+    const { jobId } = await params;
+    const [job] = await db.select().from(docJobs).where(eq(docJobs.id, jobId));
+    if (!job) {
+      return NextResponse.json({ error: "Document job not found." }, { status: 404 });
     }
 
-    const sarvamJobId = await submitDocExtract(file);
-
-    const [job] = await db
-      .insert(docJobs)
-      .values({
-        sarvamJobId,
-        status: "queued",
-        fileName: file.name,
-      })
-      .returning();
-
-    return NextResponse.json(
-      {
+    // Already finished — return cached state.
+    if (job.status === "completed" || job.status === "failed") {
+      return NextResponse.json({
         jobId: job.id,
         status: job.status,
-        fileName: job.fileName,
+        result: job.result,
+        error: job.error,
+        entryId: job.entryId,
         mock: isMockMode(),
-      },
-      { status: 201 },
-    );
+      });
+    }
+
+    let status: "queued" | "processing" | "completed" | "failed" = job.status;
+    let result: DocExtractResult | undefined;
+    let error: string | undefined;
+
+    if (isMockMode()) {
+      const elapsed = Date.now() - new Date(job.createdAt).getTime();
+      if (elapsed < 2000) status = "queued";
+      else if (elapsed < 5000) status = "processing";
+      else {
+        status = "completed";
+        result = mockDocExtract(job.fileName ?? "bill");
+      }
+    } else if (job.sarvamJobId) {
+      const polled = await getDocJobStatus(job.sarvamJobId);
+      status = polled.status;
+      result = polled.result;
+      error = polled.error;
+    }
+
+    // Persist progress.
+    await db
+      .update(docJobs)
+      .set({
+        status,
+        result: result ?? job.result,
+        error: error ?? job.error,
+        updatedAt: new Date(),
+      })
+      .where(eq(docJobs.id, job.id));
+
+    let entryId: string | null = job.entryId;
+
+    // On completion, save the extracted bill into the ledger (once).
+    if (status === "completed" && !entryId) {
+      const extracted = result ?? (job.result as DocExtractResult | null) ?? {};
+      const amount = Number(extracted.total_amount ?? 0) || 0;
+      const supplier = extracted.supplier_name ?? "Supplier";
+      const [entry] = await db
+        .insert(ledgerEntries)
+        .values({
+          type: "expense",
+          description: `Bill from ${supplier}${extracted.bill_number ? ` (${extracted.bill_number})` : ""}`,
+          items: extracted.items ?? [],
+          amount: amount.toFixed(2),
+          party: supplier,
+          source: "bill",
+        })
+        .returning({ id: ledgerEntries.id });
+      entryId = entry.id;
+      await db
+        .update(docJobs)
+        .set({ entryId, updatedAt: new Date() })
+        .where(eq(docJobs.id, job.id));
+    }
+
+    return NextResponse.json({
+      jobId: job.id,
+      status,
+      result: result ?? job.result,
+      error: error ?? job.error,
+      entryId,
+      mock: isMockMode(),
+    });
   } catch (err) {
     if (err instanceof SarvamApiError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }
-    console.error("POST /api/bills failed", err);
-    return NextResponse.json({ error: "Could not start document processing." }, { status: 500 });
+    console.error("GET /api/bills/[jobId] failed", err);
+    return NextResponse.json({ error: "Could not check document status." }, { status: 500 });
   }
 }
